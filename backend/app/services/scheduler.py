@@ -1,9 +1,11 @@
 import logging
 import asyncio
+import time
 from types import SimpleNamespace
 from datetime import datetime, timezone, timedelta
 from functools import lru_cache
 from app.core.logging_config import local_now
+from app.core.timeparse import parse_ts
 from app.core.config import get_settings
 from app.core.database import get_supabase_client, db
 from app.core.error_monitor import monitor
@@ -15,6 +17,7 @@ from app.services.mtf_engine import MTFEngine
 from app.services.ai_analysis import AIAnalysisService
 from app.services.line_notification import LineNotificationService, MONTHLY_LIMIT, SENT
 from app.schemas.stock import StockSignalSummary
+from app.services.splits import apply_pending_splits
 
 logger = logging.getLogger(__name__)
 
@@ -25,17 +28,8 @@ OPEN_POSITION_SCAN_LIMIT = 5000
 # An armed BUY setup can only be confirmed by a trigger at least this much later.
 ARM_MIN_AGE_HOURS = 12
 
-
-def _parse_ts(value: str) -> datetime:
-    """Parse a Postgres timestamptz string (fractional seconds of any length)."""
-    text = value.replace("Z", "+00:00")
-    if "." in text:
-        head, rest = text.split(".", 1)
-        tz_at = max(rest.find("+"), rest.find("-"))
-        frac, tz = (rest[:tz_at], rest[tz_at:]) if tz_at != -1 else (rest, "")
-        text = f"{head}.{frac[:6].ljust(6, '0')}{tz}"
-    parsed = datetime.fromisoformat(text)
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+# How often stored prices are checked against new stock splits.
+SPLIT_CHECK_INTERVAL_SECONDS = 3600
 
 
 class AnalysisScheduler:
@@ -77,6 +71,8 @@ class AnalysisScheduler:
         # symbol -> (armed_price, armed_at): buy setups seen once and waiting for a
         # lower re-trigger. Mirrors the buy_arms table so a restart keeps them.
         self._buy_arms: dict = {}
+        # monotonic time of the last stock-split check (None = never)
+        self._splits_checked_at = None
 
     @property
     def supabase(self):
@@ -138,6 +134,11 @@ class AnalysisScheduler:
                 print("No watched symbols are in an open market this cycle.")
                 monitor.log_scheduler_success()
                 return
+
+            # Rescale stored prices for any new stock split FIRST, so every
+            # comparison below (take-profit targets, repeat guard, armed setups)
+            # is on the same scale as today's quotes.
+            await self._maybe_apply_splits()
 
             recently_alerted = await self._get_recently_alerted()
             # Positions the user was told to open — SELL is a take-profit on these.
@@ -249,6 +250,21 @@ class AnalysisScheduler:
             # re-alert users who are still inside their cooldown window.
             raise
 
+    async def _maybe_apply_splits(self) -> None:
+        """Apply new stock splits to stored prices, at most once an hour. Splits
+        take effect at the open, so the first cycle of the day picks them up."""
+        now = time.monotonic()
+        if (self._splits_checked_at is not None
+                and now - self._splits_checked_at < SPLIT_CHECK_INTERVAL_SECONDS):
+            return
+        self._splits_checked_at = now
+        try:
+            for split, rows in await apply_pending_splits(self.supabase):
+                print(f"  SPLIT applied: {split.symbol} {split.ratio} "
+                      f"(effective {split.at:%Y-%m-%d}) — rescaled {rows} alert row(s)")
+        except Exception as e:
+            logger.error(f"Stock-split adjustment failed: {e}")
+
     async def _get_last_buys(self) -> dict:
         """(user_id, symbol) -> price of the most recent BUY alert in the repeat-BUY
         window (REBUY_WINDOW_DAYS). Empty when the guard is disabled or on error —
@@ -286,7 +302,7 @@ class AnalysisScheduler:
                 self.supabase.table("buy_arms").select("symbol, armed_price, armed_at")
             )
             self._buy_arms = {
-                row["symbol"]: (float(row["armed_price"]), _parse_ts(row["armed_at"]))
+                row["symbol"]: (float(row["armed_price"]), parse_ts(row["armed_at"]))
                 for row in response.data
             }
         except Exception as e:
